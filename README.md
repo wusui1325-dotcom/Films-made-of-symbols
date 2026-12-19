@@ -1,2 +1,42 @@
-# Films-made-of-symbols
-Films Made of Symbols — Convert videos into symbol art (←↑↓→, ASCII, Braille, Blocks, Halftone, Symbols) and export in native resolution.
+# Films Made of Symbols (FMOS)
+
+將任意影片在瀏覽器內即時轉換為純粹的符號影像，並以**原生畫質與原始比例**直接匯出。
+
+**線上體驗**：[https://fmos.wusper.com](https://fmos.wusper.com)
+
+## 特色
+
+- **六種符號製作方式**：
+  - `←↑↓→` 箭頭流向（依局部亮度梯度決定箭頭方向）
+  - `ASCII` 經典明暗字元
+  - `盲文` Unicode 2×4 點陣高細節渲染
+  - `區塊` 半色調幾何方塊（`░▒▓█`）
+  - `網點` 幾何圓點半色調
+  - `符號` 數學與排版符號（`·-+×÷=≠∑#`）
+- **自動匹配影片比例的精細度（`xx×xx`）**：依匯入影片原始長寬比動態產生對應欄×列網格（如 16:9 的 `32×18` ~ `160×90`、9:16 的 `18×32` ~ `90×160`）。
+- **原生畫質原比例匯出**：全程於本機瀏覽器以影片原始解析度（`videoWidth × videoHeight`）逐格渲染並保留音訊，不上傳任何檔案。
+- **現代黑白平面流線體介面**：極簡無干擾設計，所有項目均配有專屬圖示，說明收斂於圓形 `?` 彈窗。
+
+## 專案結構
+
+```
+Films-made-of-symbols/
+├── index.html   # 主介面結構
+├── styles.css   # 黑白平面流線體樣式
+├── engine.js    # 符號渲染與原生畫質匯出引擎
+├── app.js       # 互動控制與範例影片生成器
+├── LICENSE      # MIT 授權條款
+└── README.md
+```
+
+## 本機執行
+
+純靜態前端專案，無需建置工具，直接以任意靜態伺服器啟動即可：
+
+```bash
+python3 -m http.server 8080
+```
+
+## License
+
+[MIT](./LICENSE)
