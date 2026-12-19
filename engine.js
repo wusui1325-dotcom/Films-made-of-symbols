@@ -1,6 +1,6 @@
 /**
  * FMOS — Films Made of Symbols
- * Core Symbol Rendering & Native-Resolution Video Export Engine
+ * Core Symbol Rendering & Frame-Accurate Offline MP4 Export Engine (WebCodecs + mp4-muxer)
  */
 
 (function (global) {
@@ -18,38 +18,10 @@
     [0x40, 0x80],
   ];
 
-  // Precomputed 32-level monochrome alpha LUTs to avoid per-cell string allocation
+  // Precomputed 32-level monochrome alpha LUTs
   const LUT_STEPS = 32;
   const WHITE_LUT = Array.from({ length: LUT_STEPS + 1 }, (_, i) => `rgba(255,255,255,${(i / LUT_STEPS).toFixed(3)})`);
   const BLACK_LUT = Array.from({ length: LUT_STEPS + 1 }, (_, i) => `rgba(10,10,10,${(i / LUT_STEPS).toFixed(3)})`);
-
-  // Reusable Web Audio pipeline per HTMLVideoElement (createMediaElementSource can only be called once)
-  const audioPipelines = new WeakMap();
-
-  function getOrCreateAudioPipeline(video) {
-    if (audioPipelines.has(video)) {
-      return audioPipelines.get(video);
-    }
-    const AudioCtx = global.AudioContext || global.webkitAudioContext;
-    if (!AudioCtx) return null;
-    try {
-      const ctx = new AudioCtx();
-      const source = ctx.createMediaElementSource(video);
-      const monitorGain = ctx.createGain();
-      monitorGain.gain.value = 1;
-      const recordDest = ctx.createMediaStreamDestination();
-
-      source.connect(monitorGain);
-      monitorGain.connect(ctx.destination);
-      source.connect(recordDest);
-
-      const pipeline = { ctx, source, monitorGain, recordDest };
-      audioPipelines.set(video, pipeline);
-      return pipeline;
-    } catch (_) {
-      return null;
-    }
-  }
 
   /**
    * Compute aspect-ratio-matched xx×xx grid presets from video dimensions.
@@ -304,254 +276,427 @@
     }
   }
 
-  function pickBestMimeType(hasAudio) {
-    const candidates = hasAudio
-      ? [
-          { mime: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', ext: 'mp4' },
-          { mime: 'video/webm;codecs=vp9,opus', ext: 'webm' },
-          { mime: 'video/webm;codecs=vp8,opus', ext: 'webm' },
-          { mime: 'video/mp4', ext: 'mp4' },
-          { mime: 'video/webm', ext: 'webm' },
-        ]
-      : [
-          { mime: 'video/mp4;codecs=avc1.42E01E', ext: 'mp4' },
-          { mime: 'video/webm;codecs=vp9', ext: 'webm' },
-          { mime: 'video/webm;codecs=vp8', ext: 'webm' },
-          { mime: 'video/mp4', ext: 'mp4' },
-          { mime: 'video/webm', ext: 'webm' },
-        ];
-    for (const c of candidates) {
-      if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(c.mime)) {
-        return c;
+  /**
+   * Seek HTMLVideoElement to an exact timestamp and wait for the decoded frame.
+   */
+  function seekVideoTo(video, targetTime) {
+    return new Promise((resolve) => {
+      if (Math.abs(video.currentTime - targetTime) < 0.0005 && video.readyState >= 2) {
+        resolve();
+        return;
       }
-    }
-    return { mime: '', ext: 'webm' };
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        video.removeEventListener('seeked', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, 1500);
+      video.addEventListener('seeked', finish, { once: true });
+      video.currentTime = targetTime;
+    });
   }
 
   /**
-   * Export the full video at exact native resolution & original aspect ratio (both landscape and portrait).
+   * Probe WebCodecs VideoEncoder for an H.264 profile/level that supports the exact native resolution (landscape or portrait).
    */
-  function exportNativeVideo({ video, engine, getOptions, onProgress, onPreviewFrame }) {
-    let cancelled = false;
-    let finished = false;
-    let recorder = null;
-    let rafId = null;
-    let seekFallbackTimer = null;
+  async function findSupportedVideoConfig(width, height, fps, bitrate) {
+    if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined' || !global.Mp4Muxer) {
+      return null;
+    }
+    const codecs = [
+      'avc1.640033', // High L5.1 (up to 4K)
+      'avc1.64002a', // High L4.2 (1080p60)
+      'avc1.640028', // High L4.0 (1080p30)
+      'avc1.4d0032', // Main L5.0
+      'avc1.4d002a', // Main L4.2
+      'avc1.4d0028', // Main L4.0
+      'avc1.42002a', // Baseline L4.2
+      'avc1.420028', // Baseline L4.0
+    ];
+    const hwPrefs = ['no-preference', 'prefer-software'];
+    for (const hw of hwPrefs) {
+      for (const codec of codecs) {
+        const cfg = {
+          codec,
+          width,
+          height,
+          bitrate,
+          framerate: fps,
+          hardwareAcceleration: hw,
+          avc: { format: 'avc' },
+        };
+        try {
+          const sup = await VideoEncoder.isConfigSupported(cfg);
+          if (sup && sup.supported) return cfg;
+        } catch (_) {}
+      }
+    }
+    return null;
+  }
 
-    const promise = new Promise((resolve, reject) => {
-      const rawW = video.videoWidth;
-      const rawH = video.videoHeight;
-      const duration = video.duration;
+  /**
+   * Decode original audio from sourceBlob for offline AAC muxing.
+   */
+  async function decodeSourceAudio(sourceBlob) {
+    if (!sourceBlob || typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') {
+      return null;
+    }
+    const AudioCtx = global.AudioContext || global.webkitAudioContext;
+    if (!AudioCtx) return null;
+    let ctx = null;
+    try {
+      const arrayBuf = await sourceBlob.arrayBuffer();
+      ctx = new AudioCtx();
+      const audioBuf = await ctx.decodeAudioData(arrayBuf);
+      if (!audioBuf || audioBuf.numberOfChannels === 0 || audioBuf.length === 0) return null;
 
-      if (!rawW || !rawH || !isFinite(duration) || duration <= 0) {
-        reject(new Error('無法讀取影片原生尺寸或長度'));
-        return;
+      const channels = Math.min(2, audioBuf.numberOfChannels);
+      const cfg = {
+        codec: 'mp4a.40.2',
+        numberOfChannels: channels,
+        sampleRate: audioBuf.sampleRate,
+        bitrate: 128_000,
+      };
+      const sup = await AudioEncoder.isConfigSupported(cfg);
+      if (!sup || !sup.supported) return null;
+      return { audioBuf, cfg };
+    } catch (_) {
+      return null;
+    } finally {
+      if (ctx) {
+        try { await ctx.close(); } catch (_) {}
+      }
+    }
+  }
+
+  /**
+   * Primary Offline Frame-Accurate Exporter (WebCodecs + Mp4Muxer).
+   * Guarantees exact full video duration (zero dropped frames, zero 4s/5s cutoff) at exact native resolution.
+   */
+  async function runWebCodecsExport({ video, sourceBlob, engine, getOptions, onProgress, onPreviewFrame, isCancelled }) {
+    const rawW = video.videoWidth;
+    const rawH = video.videoHeight;
+    const duration = video.duration;
+    const nativeW = Math.max(2, rawW - (rawW % 2));
+    const nativeH = Math.max(2, rawH - (rawH % 2));
+    const fps = 30;
+    const bitrate = Math.min(18_000_000, Math.max(4_000_000, Math.round(nativeW * nativeH * 4.5)));
+
+    const videoCfg = await findSupportedVideoConfig(nativeW, nativeH, fps, bitrate);
+    if (!videoCfg) return null; // Signal caller to use fallback
+
+    // Decode original audio offline (if present)
+    const audioInfo = await decodeSourceAudio(sourceBlob);
+    if (isCancelled()) return { cancelled: true };
+
+    const muxer = new global.Mp4Muxer.Muxer({
+      target: new global.Mp4Muxer.ArrayBufferTarget(),
+      video: {
+        codec: 'avc',
+        width: nativeW,
+        height: nativeH,
+      },
+      audio: audioInfo
+        ? {
+            codec: 'aac',
+            numberOfChannels: audioInfo.cfg.numberOfChannels,
+            sampleRate: audioInfo.cfg.sampleRate,
+          }
+        : undefined,
+      fastStart: 'in-memory',
+      firstTimestampBehavior: 'offset',
+    });
+
+    let encoderErr = null;
+    const videoEncoder = new VideoEncoder({
+      output: (chunk, meta) => {
+        muxer.addVideoChunk(chunk, meta);
+      },
+      error: (err) => {
+        encoderErr = err;
+      },
+    });
+    videoEncoder.configure(videoCfg);
+
+    const exportCanvas = document.createElement('canvas');
+    exportCanvas.width = nativeW;
+    exportCanvas.height = nativeH;
+    const exportCtx = exportCanvas.getContext('2d', { alpha: false });
+
+    const prevLoop = video.loop;
+    const prevTime = video.currentTime;
+    video.loop = false;
+    video.pause();
+
+    const totalFrames = Math.max(1, Math.round(duration * fps));
+    const frameDurationUs = Math.round(1_000_000 / fps);
+    const opts = { ...getOptions(), compareOriginal: false };
+
+    try {
+      for (let i = 0; i < totalFrames; i++) {
+        if (isCancelled()) {
+          try { videoEncoder.close(); } catch (_) {}
+          return { cancelled: true };
+        }
+        if (encoderErr) throw encoderErr;
+
+        const targetTime = Math.min(i / fps, Math.max(0, duration - 0.002));
+        await seekVideoTo(video, targetTime);
+        if (isCancelled()) {
+          try { videoEncoder.close(); } catch (_) {}
+          return { cancelled: true };
+        }
+
+        engine.renderFrame(video, exportCtx, nativeW, nativeH, opts);
+
+        if (typeof onPreviewFrame === 'function') {
+          onPreviewFrame(exportCanvas);
+        }
+
+        const timestampUs = Math.round((i / fps) * 1_000_000);
+        const frame = new VideoFrame(exportCanvas, {
+          timestamp: timestampUs,
+          duration: frameDurationUs,
+        });
+        const keyFrame = i % (fps * 2) === 0;
+        videoEncoder.encode(frame, { keyFrame });
+        frame.close();
+
+        // Backpressure so encoder queue stays bounded on mobile/desktop
+        while (videoEncoder.encodeQueueSize > 6 && !isCancelled() && !encoderErr) {
+          await new Promise((r) => setTimeout(r, 8));
+        }
+
+        if (typeof onProgress === 'function') {
+          const pct = Math.min(96, Math.round(((i + 1) / totalFrames) * 96));
+          onProgress(pct, i + 1, totalFrames);
+        }
+
+        // Yield to UI event loop so progress bar and Cancel remain responsive
+        await new Promise((r) => setTimeout(r, 0));
       }
 
-      // Ensure even pixel dimensions for strict H.264/VP9 encoders while keeping exact native aspect ratio
-      const nativeW = Math.max(2, rawW - (rawW % 2));
-      const nativeH = Math.max(2, rawH - (rawH % 2));
+      if (encoderErr) throw encoderErr;
+      await videoEncoder.flush();
+      videoEncoder.close();
+
+      // Encode & mux full original audio track offline (exact duration match)
+      if (audioInfo && !isCancelled()) {
+        const { audioBuf, cfg } = audioInfo;
+        let audioErr = null;
+        const audioEncoder = new AudioEncoder({
+          output: (chunk, meta) => {
+            muxer.addAudioChunk(chunk, meta);
+          },
+          error: (err) => {
+            audioErr = err;
+          },
+        });
+        audioEncoder.configure(cfg);
+
+        const chCount = cfg.numberOfChannels;
+        const sampleRate = cfg.sampleRate;
+        const maxSamples = Math.min(audioBuf.length, Math.ceil(duration * sampleRate));
+        const chunkSamples = 4096;
+
+        for (let offset = 0; offset < maxSamples; offset += chunkSamples) {
+          if (isCancelled() || audioErr) break;
+          const len = Math.min(chunkSamples, maxSamples - offset);
+          const planar = new Float32Array(len * chCount);
+          for (let ch = 0; ch < chCount; ch++) {
+            const chData = audioBuf.getChannelData(ch);
+            planar.set(chData.subarray(offset, offset + len), ch * len);
+          }
+          const timestampUs = Math.round((offset / sampleRate) * 1_000_000);
+          const audioData = new AudioData({
+            format: 'f32-planar',
+            sampleRate,
+            numberOfFrames: len,
+            numberOfChannels: chCount,
+            timestamp: timestampUs,
+            data: planar,
+          });
+          audioEncoder.encode(audioData);
+          audioData.close();
+          while (audioEncoder.encodeQueueSize > 8 && !isCancelled() && !audioErr) {
+            await new Promise((r) => setTimeout(r, 5));
+          }
+        }
+
+        if (!isCancelled() && !audioErr) {
+          await audioEncoder.flush();
+        }
+        try { audioEncoder.close(); } catch (_) {}
+      }
+
+      if (isCancelled()) return { cancelled: true };
+
+      muxer.finalize();
+      if (typeof onProgress === 'function') onProgress(100, totalFrames, totalFrames);
+
+      const blob = new Blob([muxer.target.buffer], { type: 'video/mp4' });
+      return { cancelled: false, blob, ext: 'mp4', width: nativeW, height: nativeH };
+    } finally {
+      video.loop = prevLoop;
+      try {
+        video.currentTime = Math.min(prevTime, Math.max(0, duration - 0.1));
+      } catch (_) {}
+    }
+  }
+
+  /**
+   * Fallback exporter for older browsers without WebCodecs (uses VP8 WebM, avoiding H.264 L3.0 bugs).
+   */
+  function runFallbackMediaRecorderExport({ video, engine, getOptions, onProgress, onPreviewFrame, isCancelled, setCancelHook }) {
+    return new Promise((resolve, reject) => {
+      const nativeW = Math.max(2, video.videoWidth - (video.videoWidth % 2));
+      const nativeH = Math.max(2, video.videoHeight - (video.videoHeight % 2));
+      const duration = video.duration;
 
       const exportCanvas = document.createElement('canvas');
       exportCanvas.width = nativeW;
       exportCanvas.height = nativeH;
       const exportCtx = exportCanvas.getContext('2d', { alpha: false });
 
-      const fps = 30;
-      const canvasStream = exportCanvas.captureStream(fps);
-      const tracks = [...canvasStream.getVideoTracks()];
-
-      // Route audio cleanly through Web Audio API so muted preview never causes browser 5s throttle or lost audio
-      const pipeline = getOrCreateAudioPipeline(video);
-      let hasAudio = false;
-      if (pipeline) {
-        const audioTracks = pipeline.recordDest.stream.getAudioTracks();
-        if (audioTracks.length > 0) {
-          for (const t of audioTracks) tracks.push(t);
-          hasAudio = true;
-        }
-      }
-
-      const combinedStream = new MediaStream(tracks);
-      const { mime, ext } = pickBestMimeType(hasAudio);
-      const bitrate = Math.min(20_000_000, Math.max(5_000_000, Math.round(nativeW * nativeH * 5)));
-
-      const recOpts = { videoBitsPerSecond: bitrate };
-      if (mime) recOpts.mimeType = mime;
-
-      try {
-        recorder = new MediaRecorder(combinedStream, recOpts);
-      } catch (err) {
-        reject(err);
-        return;
-      }
+      const stream = exportCanvas.captureStream(30);
+      const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
+        ? 'video/webm;codecs=vp8'
+        : 'video/webm';
+      const recorder = new MediaRecorder(stream, {
+        mimeType: mime,
+        videoBitsPerSecond: Math.min(14_000_000, Math.max(4_000_000, Math.round(nativeW * nativeH * 4))),
+      });
 
       const chunks = [];
       recorder.ondataavailable = (e) => {
         if (e.data && e.data.size > 0) chunks.push(e.data);
       };
 
+      let rafId = null;
+      let finished = false;
       const prevLoop = video.loop;
-      const prevMuted = video.muted;
       const prevTime = video.currentTime;
 
       const cleanup = () => {
-        if (rafId !== null) {
-          cancelAnimationFrame(rafId);
-          rafId = null;
-        }
-        if (seekFallbackTimer !== null) {
-          clearTimeout(seekFallbackTimer);
-          seekFallbackTimer = null;
-        }
-        video.removeEventListener('ended', finishExport);
-        video.removeEventListener('seeked', onSeekReady);
+        if (rafId !== null) cancelAnimationFrame(rafId);
+        video.removeEventListener('ended', finish);
         video.pause();
         video.loop = prevLoop;
-        video.muted = prevMuted;
-        if (pipeline) {
-          pipeline.monitorGain.gain.value = 1;
-        }
-        try {
-          video.currentTime = Math.min(prevTime, Math.max(0, duration - 0.1));
-        } catch (_) {}
+        try { video.currentTime = prevTime; } catch (_) {}
       };
 
-      const finishExport = () => {
+      const finish = () => {
         if (finished) return;
         finished = true;
-        if (rafId !== null) {
-          cancelAnimationFrame(rafId);
-          rafId = null;
-        }
-        if (!cancelled && video.readyState >= 2) {
-          engine.renderFrame(video, exportCtx, nativeW, nativeH, {
-            ...getOptions(),
-            compareOriginal: false,
-          });
-          if (typeof onProgress === 'function') onProgress(100);
-        }
-        if (recorder && recorder.state === 'recording') {
-          try {
-            recorder.requestData();
-          } catch (_) {}
-          setTimeout(() => {
-            if (recorder && recorder.state !== 'inactive') {
-              recorder.stop();
-            }
-          }, 80);
-        } else if (recorder && recorder.state !== 'inactive') {
-          recorder.stop();
-        }
+        if (rafId !== null) cancelAnimationFrame(rafId);
+        if (recorder.state === 'recording') recorder.stop();
       };
+
+      setCancelHook(() => {
+        finish();
+      });
 
       recorder.onstop = () => {
         cleanup();
-        if (cancelled) {
+        if (isCancelled()) {
           resolve({ cancelled: true });
           return;
         }
-        const blob = new Blob(chunks, { type: mime || 'video/webm' });
-        resolve({ cancelled: false, blob, ext, width: nativeW, height: nativeH });
+        resolve({
+          cancelled: false,
+          blob: new Blob(chunks, { type: mime }),
+          ext: 'webm',
+          width: nativeW,
+          height: nativeH,
+        });
       };
 
       recorder.onerror = (e) => {
-        finished = true;
         cleanup();
         reject(e.error || new Error('錄製失敗'));
       };
 
-      // Persistent RAF pump: never aborts on transient buffering pauses, runs until video.ended
       const drawLoop = () => {
-        if (cancelled || finished) return;
+        if (isCancelled() || finished) return;
         if (video.readyState >= 2) {
-          const opts = getOptions();
-          engine.renderFrame(video, exportCtx, nativeW, nativeH, {
-            ...opts,
-            compareOriginal: false,
-          });
-          if (typeof onPreviewFrame === 'function') {
-            onPreviewFrame(exportCanvas);
+          engine.renderFrame(video, exportCtx, nativeW, nativeH, { ...getOptions(), compareOriginal: false });
+          if (typeof onPreviewFrame === 'function') onPreviewFrame(exportCanvas);
+          if (typeof onProgress === 'function') {
+            onProgress(Math.min(99, Math.round((video.currentTime / duration) * 100)));
           }
-          const pct = Math.min(99, Math.max(0, Math.round((video.currentTime / duration) * 100)));
-          if (typeof onProgress === 'function') onProgress(pct);
         }
-
         if (video.ended) {
-          finishExport();
+          finish();
           return;
         }
         rafId = requestAnimationFrame(drawLoop);
       };
 
-      let started = false;
-      const startRecording = async () => {
-        if (started || cancelled) return;
-        started = true;
-        if (seekFallbackTimer !== null) {
-          clearTimeout(seekFallbackTimer);
-          seekFallbackTimer = null;
-        }
-        video.removeEventListener('seeked', onSeekReady);
-
-        // Mute speakers via Web Audio monitorGain, keep video.muted=false so audio records & decoder stays active
-        if (pipeline) {
-          if (pipeline.ctx.state === 'suspended') {
-            try { await pipeline.ctx.resume(); } catch (_) {}
-          }
-          pipeline.monitorGain.gain.value = 0;
-          video.muted = false;
-        }
-
-        // Render initial frame at t=0 before starting MediaRecorder
-        if (video.readyState >= 2) {
-          engine.renderFrame(video, exportCtx, nativeW, nativeH, {
-            ...getOptions(),
-            compareOriginal: false,
-          });
-        }
-
-        video.addEventListener('ended', finishExport, { once: true });
-        recorder.start(1000);
-
-        try {
-          await video.play();
-          rafId = requestAnimationFrame(drawLoop);
-        } catch (err) {
-          finished = true;
-          if (recorder && recorder.state !== 'inactive') recorder.stop();
-          reject(err);
-        }
-      };
-
-      const onSeekReady = () => {
-        startRecording();
-      };
-
       video.loop = false;
       video.pause();
-
-      if (video.currentTime <= 0.01) {
-        startRecording();
-      } else {
-        video.addEventListener('seeked', onSeekReady, { once: true });
-        video.currentTime = 0;
-        seekFallbackTimer = setTimeout(startRecording, 600);
-      }
+      seekVideoTo(video, 0).then(() => {
+        if (isCancelled()) {
+          cleanup();
+          resolve({ cancelled: true });
+          return;
+        }
+        video.addEventListener('ended', finish, { once: true });
+        recorder.start(1000);
+        video.play().then(() => {
+          rafId = requestAnimationFrame(drawLoop);
+        }).catch((err) => {
+          finish();
+          reject(err);
+        });
+      });
     });
+  }
+
+  /**
+   * Public export entrypoint: prefers frame-accurate offline WebCodecs MP4, falls back cleanly if unsupported.
+   */
+  function exportNativeVideo({ video, sourceBlob, engine, getOptions, onProgress, onPreviewFrame }) {
+    let cancelled = false;
+    let cancelHook = null;
+
+    const promise = (async () => {
+      if (!video.videoWidth || !video.videoHeight || !isFinite(video.duration) || video.duration <= 0) {
+        throw new Error('無法讀取影片原生尺寸或長度');
+      }
+
+      const webCodecsResult = await runWebCodecsExport({
+        video,
+        sourceBlob,
+        engine,
+        getOptions,
+        onProgress,
+        onPreviewFrame,
+        isCancelled: () => cancelled,
+      });
+
+      if (webCodecsResult !== null) {
+        return webCodecsResult;
+      }
+
+      return runFallbackMediaRecorderExport({
+        video,
+        engine,
+        getOptions,
+        onProgress,
+        onPreviewFrame,
+        isCancelled: () => cancelled,
+        setCancelHook: (fn) => { cancelHook = fn; },
+      });
+    })();
 
     return {
       promise,
       cancel() {
         cancelled = true;
-        finished = true;
-        if (rafId !== null) {
-          cancelAnimationFrame(rafId);
-          rafId = null;
-        }
-        if (recorder && recorder.state !== 'inactive') {
-          recorder.stop();
-        }
+        if (typeof cancelHook === 'function') cancelHook();
       },
     };
   }

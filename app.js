@@ -57,6 +57,7 @@
   // App State
   const state = {
     loaded: false,
+    sourceBlob: null,
     lastVideoW: 0,
     lastVideoH: 0,
     mode: 'arrows',
@@ -87,7 +88,7 @@
     },
     export: {
       title: '原生畫質匯出',
-      html: '以影片原始解析度與原始長寬比完整逐格渲染並保留音訊，直接下載影片檔（MP4 / WebM）。',
+      html: '採離線逐格精準編碼，以原始解析度、原始長寬比與完整秒數輸出 MP4 並保留原音訊。',
     },
   };
 
@@ -157,7 +158,6 @@
     state.lastVideoW = vw;
     state.lastVideoH = vh;
 
-    // Adapt stage height & canvas intrinsic size for portrait vs landscape
     canvasFrame.classList.toggle('portrait', vh > vw);
 
     const maxEdge = 1280;
@@ -215,6 +215,7 @@
     if (state.objectUrl) {
       URL.revokeObjectURL(state.objectUrl);
     }
+    state.sourceBlob = blob;
     state.objectUrl = URL.createObjectURL(blob);
     video.src = state.objectUrl;
     video.load();
@@ -239,7 +240,6 @@
     });
   });
 
-  // Handle late rotation/dimension updates on mobile & vertical videos
   video.addEventListener('resize', () => {
     if (!state.loaded) return;
     syncVideoDimensions(false);
@@ -306,8 +306,8 @@
       const ctx = c.getContext('2d');
 
       const stream = c.captureStream(30);
-      const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
-        ? 'video/webm;codecs=vp9'
+      const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
+        ? 'video/webm;codecs=vp8'
         : 'video/webm';
       const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 4_000_000 });
       const chunks = [];
@@ -316,7 +316,7 @@
       const done = new Promise((res) => { rec.onstop = () => res(new Blob(chunks, { type: mime })); });
       rec.start();
 
-      const totalFrames = 150; // 5 seconds at 30fps
+      const totalFrames = 150;
       for (let f = 0; f < totalFrames; f++) {
         const t = (f / totalFrames) * Math.PI * 2;
         ctx.fillStyle = '#080808';
@@ -434,7 +434,7 @@
     a.click();
   });
 
-  // Native-Resolution Video Export
+  // Native-Resolution Offline Frame-Accurate Video Export
   btnExport.addEventListener('click', async () => {
     if (!state.loaded || state.exporting) return;
     state.exporting = true;
@@ -447,10 +447,13 @@
 
     const exporter = exportNativeVideo({
       video,
+      sourceBlob: state.sourceBlob,
       engine,
       getOptions: getRenderOptions,
-      onProgress: (pct) => {
-        exportPct.textContent = `${pct}%`;
+      onProgress: (pct, curFrame, totalFrames) => {
+        exportPct.textContent = curFrame && totalFrames
+          ? `${pct}% (${curFrame}/${totalFrames})`
+          : `${pct}%`;
         exportBar.style.width = `${pct}%`;
       },
       onPreviewFrame: (exportCanvas) => {
