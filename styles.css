@@ -52,7 +52,7 @@ html, body {
   display: none !important;
 }
 
-/* Keep source video in compositor tree so browsers never throttle/suspend decoding after ~5s */
+/* Keep source video in compositor tree so browsers never throttle/suspend decoding */
 .source-video-offscreen {
   position: fixed;
   left: -9999px;
@@ -288,7 +288,7 @@ html, body {
   justify-content: center;
 }
 
-/* Active Stage — fully adaptive for landscape, square & portrait/vertical videos */
+/* Active Stage — fully adaptive for landscape, square & portrait media */
 .stage {
   display: flex;
   flex-direction: column;
@@ -369,7 +369,7 @@ html, body {
   transition: width 0.12s linear;
 }
 
-/* Playback Bar */
+/* Playback / Media Bar */
 .playback-bar {
   display: flex;
   align-items: center;
@@ -378,6 +378,21 @@ html, body {
   border-radius: var(--radius-pill);
   border: 1px solid var(--border);
   background: var(--surface);
+}
+
+.media-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px;
+  height: 30px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  margin-right: auto;
 }
 
 .seek-slider {

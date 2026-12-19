@@ -1,6 +1,6 @@
 /**
  * FMOS — Films Made of Symbols
- * UI Controller, Demo Generator, Help Popovers & Export Orchestrator
+ * UI Controller for Video & Photo Symbol Conversion, Demo Generator & Export Orchestrator
  */
 
 (function () {
@@ -34,12 +34,16 @@
   const btnCompare = document.getElementById('btn-compare');
   const specBadge = document.getElementById('spec-badge');
 
+  const videoOnlyEls = document.querySelectorAll('.video-only');
+  const imageOnlyEls = document.querySelectorAll('.image-only');
+
   const modeGroup = document.getElementById('mode-group');
   const densityGroup = document.getElementById('density-group');
   const btnInvert = document.getElementById('btn-invert');
   const btnContrast = document.getElementById('btn-contrast');
   const btnSnapshot = document.getElementById('btn-snapshot');
   const btnExport = document.getElementById('btn-export');
+  const btnExportLabel = document.getElementById('btn-export-label');
 
   const exportOverlay = document.getElementById('export-overlay');
   const exportStatusText = document.getElementById('export-status-text');
@@ -57,9 +61,11 @@
   // App State
   const state = {
     loaded: false,
+    mediaType: null, // 'video' | 'image'
     sourceBlob: null,
-    lastVideoW: 0,
-    lastVideoH: 0,
+    sourceImage: null,
+    lastMediaW: 0,
+    lastMediaH: 0,
     mode: 'arrows',
     presets: computeDensityPresets(16, 9),
     densityIndex: 2,
@@ -76,7 +82,7 @@
   const HELP_CONTENT = {
     app: {
       title: 'FMOS',
-      html: '<ul><li>拖放或點擊匯入本地影片，全程在瀏覽器運算，不上傳伺服器。</li><li>空白鍵：播放 / 暫停；點擊眼睛圖示可對照原片。</li></ul>',
+      html: '<ul><li>支援拖放、選擇或 Ctrl+V 貼上本地影片與照片，全程於瀏覽器運算，不上傳伺服器。</li><li>空白鍵：影片播放 / 暫停；點擊眼睛圖示可對照原片或原圖。</li></ul>',
     },
     mode: {
       title: '製作方式',
@@ -84,11 +90,11 @@
     },
     density: {
       title: '精細度（密度）',
-      html: '依匯入影片的原始長寬比（橫屏 / 豎屏 / 方形）自動換算 <code>欄×列</code> 網格。數值越高細節越銳利，數值越低符號越具張力。',
+      html: '依匯入影片或照片的原始長寬比（橫向 / 豎向 / 方形）自動換算 <code>欄×列</code> 網格。數值越高細節越銳利，數值越低符號越具張力。',
     },
     export: {
       title: '原生畫質匯出',
-      html: '採離線逐格精準編碼，以原始解析度、原始長寬比與完整秒數輸出 MP4 並保留原音訊。',
+      html: '影片採離線逐格精準編碼，輸出原始解析度與完整秒數（含原音訊）；照片則直接以原始像素解析度輸出無損 PNG。',
     },
   };
 
@@ -122,6 +128,23 @@
     };
   }
 
+  function getActiveDimensions() {
+    if (state.mediaType === 'image' && state.sourceImage) {
+      return { w: state.sourceImage.naturalWidth, h: state.sourceImage.naturalHeight };
+    }
+    if (state.mediaType === 'video') {
+      return { w: video.videoWidth, h: video.videoHeight };
+    }
+    return { w: 0, h: 0 };
+  }
+
+  function syncMediaModeUI() {
+    const isImage = state.mediaType === 'image';
+    videoOnlyEls.forEach((el) => el.classList.toggle('hidden', isImage));
+    imageOnlyEls.forEach((el) => el.classList.toggle('hidden', !isImage));
+    btnExportLabel.textContent = isImage ? '匯出圖片' : '匯出影片';
+  }
+
   function renderDensityPills() {
     densityGroup.innerHTML = '';
     state.presets.forEach((p, idx) => {
@@ -145,28 +168,28 @@
       specBadge.textContent = '—';
       return;
     }
+    const { w, h } = getActiveDimensions();
     const p = currentPreset();
-    specBadge.textContent = `${video.videoWidth}×${video.videoHeight} · ${p.label}`;
+    specBadge.textContent = `${w}×${h} · ${p.label}`;
   }
 
-  function syncVideoDimensions(resetIndex) {
-    const vw = video.videoWidth;
-    const vh = video.videoHeight;
-    if (!vw || !vh) return;
+  function syncMediaDimensions(resetIndex) {
+    const { w, h } = getActiveDimensions();
+    if (!w || !h) return;
 
-    const changed = vw !== state.lastVideoW || vh !== state.lastVideoH;
-    state.lastVideoW = vw;
-    state.lastVideoH = vh;
+    const changed = w !== state.lastMediaW || h !== state.lastMediaH;
+    state.lastMediaW = w;
+    state.lastMediaH = h;
 
-    canvasFrame.classList.toggle('portrait', vh > vw);
+    canvasFrame.classList.toggle('portrait', h > w);
 
-    const maxEdge = 1280;
-    const scale = Math.min(1, maxEdge / Math.max(vw, vh));
-    previewCanvas.width = Math.max(2, Math.round(vw * scale));
-    previewCanvas.height = Math.max(2, Math.round(vh * scale));
+    const maxEdge = 1440;
+    const scale = Math.min(1, maxEdge / Math.max(w, h));
+    previewCanvas.width = Math.max(2, Math.round(w * scale));
+    previewCanvas.height = Math.max(2, Math.round(h * scale));
 
     if (changed || resetIndex) {
-      state.presets = computeDensityPresets(vw, vh);
+      state.presets = computeDensityPresets(w, h);
       state.densityIndex = Math.min(resetIndex ? 2 : state.densityIndex, state.presets.length - 1);
       renderDensityPills();
     }
@@ -174,15 +197,21 @@
   }
 
   function renderSingleFrame() {
-    if (!state.loaded || state.exporting || video.readyState < 2) return;
-    engine.renderFrame(video, previewCtx, previewCanvas.width, previewCanvas.height, getRenderOptions());
+    if (!state.loaded || state.exporting) return;
+    if (state.mediaType === 'image' && state.sourceImage) {
+      engine.renderFrame(state.sourceImage, previewCtx, previewCanvas.width, previewCanvas.height, getRenderOptions());
+      return;
+    }
+    if (state.mediaType === 'video' && video.readyState >= 2) {
+      engine.renderFrame(video, previewCtx, previewCanvas.width, previewCanvas.height, getRenderOptions());
+    }
   }
 
-  // Main Animation Loop
+  // Main Animation Loop (active for video playback)
   let loopRunning = false;
   function tick() {
     if (!loopRunning) return;
-    if (state.loaded && !state.exporting && !video.paused && !video.ended && video.readyState >= 2) {
+    if (state.loaded && state.mediaType === 'video' && !state.exporting && !video.paused && !video.ended && video.readyState >= 2) {
       engine.renderFrame(video, previewCtx, previewCanvas.width, previewCanvas.height, getRenderOptions());
       if (isFinite(video.duration) && video.duration > 0) {
         seekSlider.value = String(Math.round((video.currentTime / video.duration) * 1000));
@@ -210,20 +239,65 @@
     iconVolOn.classList.toggle('hidden', video.muted);
   }
 
+  function loadImageBlob(blob) {
+    if (state.exporting) return;
+    video.pause();
+    if (state.objectUrl) {
+      URL.revokeObjectURL(state.objectUrl);
+    }
+    const url = URL.createObjectURL(blob);
+    state.objectUrl = url;
+    state.sourceBlob = blob;
+
+    const img = new Image();
+    img.onload = () => {
+      state.loaded = true;
+      state.mediaType = 'image';
+      state.sourceImage = img;
+
+      syncMediaModeUI();
+      syncMediaDimensions(true);
+
+      dropzone.classList.add('hidden');
+      stage.classList.remove('hidden');
+      btnExport.disabled = false;
+      btnSnapshot.disabled = true;
+
+      renderSingleFrame();
+    };
+    img.onerror = () => {
+      alert('無法讀取此圖片檔案');
+    };
+    img.src = url;
+  }
+
   function loadVideoBlob(blob) {
     if (state.exporting) return;
     if (state.objectUrl) {
       URL.revokeObjectURL(state.objectUrl);
     }
+    state.sourceImage = null;
+    state.mediaType = 'video';
     state.sourceBlob = blob;
     state.objectUrl = URL.createObjectURL(blob);
     video.src = state.objectUrl;
     video.load();
   }
 
+  function loadMediaFile(file) {
+    if (!file || state.exporting) return;
+    if (file.type.startsWith('image/')) {
+      loadImageBlob(file);
+    } else if (file.type.startsWith('video/')) {
+      loadVideoBlob(file);
+    }
+  }
+
   video.addEventListener('loadedmetadata', () => {
+    if (state.mediaType !== 'video') return;
     state.loaded = true;
-    syncVideoDimensions(true);
+    syncMediaModeUI();
+    syncMediaDimensions(true);
 
     dropzone.classList.add('hidden');
     stage.classList.remove('hidden');
@@ -241,16 +315,19 @@
   });
 
   video.addEventListener('resize', () => {
-    if (!state.loaded) return;
-    syncVideoDimensions(false);
+    if (!state.loaded || state.mediaType !== 'video') return;
+    syncMediaDimensions(false);
     renderSingleFrame();
   });
 
   video.addEventListener('loadeddata', () => {
-    syncVideoDimensions(false);
+    if (state.mediaType !== 'video') return;
+    syncMediaDimensions(false);
     renderSingleFrame();
   });
-  video.addEventListener('seeked', renderSingleFrame);
+  video.addEventListener('seeked', () => {
+    if (state.mediaType === 'video') renderSingleFrame();
+  });
   video.addEventListener('play', syncPlayIcons);
   video.addEventListener('pause', syncPlayIcons);
 
@@ -263,11 +340,26 @@
 
   fileInput.addEventListener('change', (e) => {
     const file = e.target.files && e.target.files[0];
-    if (file) loadVideoBlob(file);
+    if (file) loadMediaFile(file);
     fileInput.value = '';
   });
 
-  // Drag & Drop anywhere on window
+  // Clipboard Paste Support (Ctrl+V / Cmd+V for images)
+  window.addEventListener('paste', (e) => {
+    if (state.exporting || !e.clipboardData) return;
+    const items = e.clipboardData.items || [];
+    for (const item of items) {
+      if (item.type && (item.type.startsWith('image/') || item.type.startsWith('video/'))) {
+        const file = item.getAsFile();
+        if (file) {
+          loadMediaFile(file);
+          break;
+        }
+      }
+    }
+  });
+
+  // Drag & Drop anywhere on window (Video & Image)
   let dragCounter = 0;
   window.addEventListener('dragenter', (e) => {
     e.preventDefault();
@@ -286,12 +378,10 @@
     dragCounter = 0;
     dropzone.classList.remove('dragover');
     const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-    if (file && file.type.startsWith('video/')) {
-      loadVideoBlob(file);
-    }
+    if (file) loadMediaFile(file);
   });
 
-  // Procedural Demo Video Generator (instant 16:9 monochrome kinetic study)
+  // Procedural Demo Video Generator
   async function generateDemoVideo() {
     if (state.exporting) return;
     btnDemoTop.disabled = true;
@@ -365,13 +455,13 @@
 
   // Playback Controls
   btnPlay.addEventListener('click', () => {
-    if (!state.loaded || state.exporting) return;
+    if (!state.loaded || state.mediaType !== 'video' || state.exporting) return;
     if (video.paused) video.play().catch(() => {});
     else video.pause();
   });
 
   seekSlider.addEventListener('input', () => {
-    if (!state.loaded || state.exporting || !isFinite(video.duration)) return;
+    if (!state.loaded || state.mediaType !== 'video' || state.exporting || !isFinite(video.duration)) return;
     const t = (Number(seekSlider.value) / 1000) * video.duration;
     video.currentTime = t;
     timeReadout.textContent = `${formatTime(t)} / ${formatTime(video.duration)}`;
@@ -416,27 +506,51 @@
     renderSingleFrame();
   });
 
-  // Native-Resolution PNG Snapshot
-  btnSnapshot.addEventListener('click', () => {
-    if (!state.loaded || state.exporting) return;
-    const snap = document.createElement('canvas');
-    snap.width = video.videoWidth;
-    snap.height = video.videoHeight;
-    const ctx = snap.getContext('2d', { alpha: false });
-    engine.renderFrame(video, ctx, snap.width, snap.height, {
+  // Native-Resolution PNG Export Helper (used for both Photo Export & Video Snapshot)
+  function exportNativeImagePNG(sourceEl, nativeW, nativeH) {
+    const out = document.createElement('canvas');
+    out.width = nativeW;
+    out.height = nativeH;
+    const ctx = out.getContext('2d', { alpha: false });
+    engine.renderFrame(sourceEl, ctx, nativeW, nativeH, {
       ...getRenderOptions(),
       compareOriginal: false,
     });
     const p = currentPreset();
-    const a = document.createElement('a');
-    a.href = snap.toDataURL('image/png');
-    a.download = `fmos_${state.mode}_${p.cols}x${p.rows}_${snap.width}x${snap.height}.png`;
-    a.click();
+    const filename = `fmos_${state.mode}_${p.cols}x${p.rows}_${nativeW}x${nativeH}.png`;
+    if (typeof out.toBlob === 'function') {
+      out.toBlob((blob) => {
+        if (!blob) return;
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+      }, 'image/png');
+    } else {
+      const a = document.createElement('a');
+      a.href = out.toDataURL('image/png');
+      a.download = filename;
+      a.click();
+    }
+  }
+
+  // Video Snapshot Button
+  btnSnapshot.addEventListener('click', () => {
+    if (!state.loaded || state.mediaType !== 'video' || state.exporting) return;
+    exportNativeImagePNG(video, video.videoWidth, video.videoHeight);
   });
 
-  // Native-Resolution Offline Frame-Accurate Video Export
+  // Primary Export Button (Native-Resolution Photo PNG or Offline Frame-Accurate Video)
   btnExport.addEventListener('click', async () => {
     if (!state.loaded || state.exporting) return;
+
+    if (state.mediaType === 'image' && state.sourceImage) {
+      exportNativeImagePNG(state.sourceImage, state.sourceImage.naturalWidth, state.sourceImage.naturalHeight);
+      return;
+    }
+
     state.exporting = true;
     btnExport.disabled = true;
     btnSnapshot.disabled = true;
@@ -553,14 +667,14 @@
       closeHelp();
       return;
     }
-    if (e.code === 'Space' && state.loaded && !state.exporting && e.target.tagName !== 'BUTTON') {
+    if (e.code === 'Space' && state.loaded && state.mediaType === 'video' && !state.exporting && e.target.tagName !== 'BUTTON') {
       e.preventDefault();
       if (video.paused) video.play().catch(() => {});
       else video.pause();
     }
   });
 
-  // Initial Density Pills (16:9 default before video is loaded)
+  // Initial Density Pills (16:9 default before media is loaded)
   renderDensityPills();
   syncMuteIcons();
 })();
