@@ -13,6 +13,7 @@
   const video = document.getElementById('source-video');
   const dropzone = document.getElementById('dropzone');
   const stage = document.getElementById('stage');
+  const canvasFrame = document.getElementById('canvas-frame');
   const previewCanvas = document.getElementById('preview-canvas');
   const previewCtx = previewCanvas.getContext('2d', { alpha: false });
 
@@ -56,9 +57,11 @@
   // App State
   const state = {
     loaded: false,
+    lastVideoW: 0,
+    lastVideoH: 0,
     mode: 'arrows',
     presets: computeDensityPresets(16, 9),
-    densityIndex: 2, // default 64x36
+    densityIndex: 2,
     invert: false,
     highContrast: false,
     compareOriginal: false,
@@ -80,15 +83,14 @@
     },
     density: {
       title: '精細度（密度）',
-      html: '依匯入影片的原始長寬比自動換算 <code>欄×列</code> 網格。數值越高細節越銳利，數值越低符號越具張力。',
+      html: '依匯入影片的原始長寬比（橫屏 / 豎屏 / 方形）自動換算 <code>欄×列</code> 網格。數值越高細節越銳利，數值越低符號越具張力。',
     },
     export: {
       title: '原生畫質匯出',
-      html: '以影片原始解析度與原始長寬比逐格渲染並保留音訊，直接下載影片檔（MP4 / WebM）。',
+      html: '以影片原始解析度與原始長寬比完整逐格渲染並保留音訊，直接下載影片檔（MP4 / WebM）。',
     },
   };
 
-  // Grid icon SVG for density pills (varies subtly by level)
   function densityIconSvg(levelIdx) {
     if (levelIdx <= 1) {
       return '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="4" width="7" height="7" rx="1"/><rect x="13" y="4" width="7" height="7" rx="1"/><rect x="4" y="13" width="7" height="7" rx="1"/><rect x="13" y="13" width="7" height="7" rx="1"/></svg>';
@@ -146,13 +148,29 @@
     specBadge.textContent = `${video.videoWidth}×${video.videoHeight} · ${p.label}`;
   }
 
-  function syncPreviewCanvasSize() {
-    if (!video.videoWidth || !video.videoHeight) return;
-    // Preview renders crisply up to 1280px longest edge; export uses exact native resolution
+  function syncVideoDimensions(resetIndex) {
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    if (!vw || !vh) return;
+
+    const changed = vw !== state.lastVideoW || vh !== state.lastVideoH;
+    state.lastVideoW = vw;
+    state.lastVideoH = vh;
+
+    // Adapt stage height & canvas intrinsic size for portrait vs landscape
+    canvasFrame.classList.toggle('portrait', vh > vw);
+
     const maxEdge = 1280;
-    const scale = Math.min(1, maxEdge / Math.max(video.videoWidth, video.videoHeight));
-    previewCanvas.width = Math.max(2, Math.round(video.videoWidth * scale));
-    previewCanvas.height = Math.max(2, Math.round(video.videoHeight * scale));
+    const scale = Math.min(1, maxEdge / Math.max(vw, vh));
+    previewCanvas.width = Math.max(2, Math.round(vw * scale));
+    previewCanvas.height = Math.max(2, Math.round(vh * scale));
+
+    if (changed || resetIndex) {
+      state.presets = computeDensityPresets(vw, vh);
+      state.densityIndex = Math.min(resetIndex ? 2 : state.densityIndex, state.presets.length - 1);
+      renderDensityPills();
+    }
+    updateSpecBadge();
   }
 
   function renderSingleFrame() {
@@ -204,12 +222,7 @@
 
   video.addEventListener('loadedmetadata', () => {
     state.loaded = true;
-    state.presets = computeDensityPresets(video.videoWidth, video.videoHeight);
-    state.densityIndex = Math.min(2, state.presets.length - 1);
-
-    syncPreviewCanvasSize();
-    renderDensityPills();
-    updateSpecBadge();
+    syncVideoDimensions(true);
 
     dropzone.classList.add('hidden');
     stage.classList.remove('hidden');
@@ -226,7 +239,17 @@
     });
   });
 
-  video.addEventListener('loadeddata', renderSingleFrame);
+  // Handle late rotation/dimension updates on mobile & vertical videos
+  video.addEventListener('resize', () => {
+    if (!state.loaded) return;
+    syncVideoDimensions(false);
+    renderSingleFrame();
+  });
+
+  video.addEventListener('loadeddata', () => {
+    syncVideoDimensions(false);
+    renderSingleFrame();
+  });
   video.addEventListener('seeked', renderSingleFrame);
   video.addEventListener('play', syncPlayIcons);
   video.addEventListener('pause', syncPlayIcons);
@@ -293,13 +316,12 @@
       const done = new Promise((res) => { rec.onstop = () => res(new Blob(chunks, { type: mime })); });
       rec.start();
 
-      const totalFrames = 120; // 4 seconds at 30fps
+      const totalFrames = 150; // 5 seconds at 30fps
       for (let f = 0; f < totalFrames; f++) {
         const t = (f / totalFrames) * Math.PI * 2;
         ctx.fillStyle = '#080808';
         ctx.fillRect(0, 0, w, h);
 
-        // Orbiting glowing spheres + kinetic wave rings for rich gradients
         for (let i = 0; i < 6; i++) {
           const ang = t + (i * Math.PI * 2) / 6;
           const x = w * 0.5 + Math.cos(ang) * (w * 0.28);
@@ -315,7 +337,6 @@
           ctx.fill();
         }
 
-        // Sweeping diagonal light ribbon
         ctx.save();
         ctx.translate(w / 2, h / 2);
         ctx.rotate(t * 0.5);

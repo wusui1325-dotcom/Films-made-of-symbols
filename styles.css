@@ -52,6 +52,18 @@ html, body {
   display: none !important;
 }
 
+/* Keep source video in compositor tree so browsers never throttle/suspend decoding after ~5s */
+.source-video-offscreen {
+  position: fixed;
+  left: -9999px;
+  top: 0;
+  width: 2px;
+  height: 2px;
+  opacity: 0.001;
+  pointer-events: none;
+  z-index: -1;
+}
+
 .app-shell {
   min-height: 100vh;
   max-width: 1120px;
@@ -276,7 +288,7 @@ html, body {
   justify-content: center;
 }
 
-/* Active Stage */
+/* Active Stage — fully adaptive for landscape, square & portrait/vertical videos */
 .stage {
   display: flex;
   flex-direction: column;
@@ -286,21 +298,26 @@ html, body {
 .canvas-frame {
   position: relative;
   width: 100%;
-  height: min(56vh, 520px);
+  height: min(56vh, 540px);
   min-height: 280px;
   border-radius: var(--radius-card);
   background: var(--stage-bg);
   border: 1px solid var(--border);
   overflow: hidden;
-  display: grid;
-  place-items: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: height 0.25s var(--ease);
+}
+
+.canvas-frame.portrait {
+  height: min(68vh, 660px);
 }
 
 #preview-canvas {
-  max-width: 100%;
-  max-height: 100%;
-  width: auto;
-  height: auto;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
   display: block;
 }
 
@@ -505,6 +522,12 @@ html, body {
   .brand-sub,
   .spec-badge {
     display: none;
+  }
+  .canvas-frame {
+    height: min(50vh, 420px);
+  }
+  .canvas-frame.portrait {
+    height: min(64vh, 560px);
   }
   .playback-bar {
     flex-wrap: wrap;

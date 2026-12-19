@@ -61,9 +61,9 @@
       </div>
     </header>
 
-    <!-- Hidden file input -->
+    <!-- Hidden file input & offscreen (non-display:none) source video -->
     <input id="file-input" type="file" accept="video/*" hidden>
-    <video id="source-video" playsinline muted loop crossorigin="anonymous" hidden></video>
+    <video id="source-video" class="source-video-offscreen" playsinline webkit-playsinline muted loop crossorigin="anonymous"></video>
 
     <!-- Main Stage -->
     <main class="stage-wrap">
@@ -95,7 +95,7 @@
       </section>
 
       <section id="stage" class="stage hidden" aria-label="預覽畫布">
-        <div class="canvas-frame">
+        <div id="canvas-frame" class="canvas-frame">
           <canvas id="preview-canvas"></canvas>
           <div id="export-overlay" class="export-overlay hidden">
             <div class="export-card">

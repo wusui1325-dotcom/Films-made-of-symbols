@@ -10,15 +10,46 @@
   const BLOCK_RAMP = ' ░▒▓█';
   const SYMBOL_RAMP = ' ·-+×÷=≠∑#';
 
-  // Unicode Braille dot bit positions for 2x4 subgrid:
-  // (0,0)=0x01, (0,1)=0x02, (0,2)=0x04, (0,3)=0x40
-  // (1,0)=0x08, (1,1)=0x10, (1,2)=0x20, (1,3)=0x80
+  // Unicode Braille dot bit positions for 2x4 subgrid
   const BRAILLE_BITS = [
     [0x01, 0x08],
     [0x02, 0x10],
     [0x04, 0x20],
     [0x40, 0x80],
   ];
+
+  // Precomputed 32-level monochrome alpha LUTs to avoid per-cell string allocation
+  const LUT_STEPS = 32;
+  const WHITE_LUT = Array.from({ length: LUT_STEPS + 1 }, (_, i) => `rgba(255,255,255,${(i / LUT_STEPS).toFixed(3)})`);
+  const BLACK_LUT = Array.from({ length: LUT_STEPS + 1 }, (_, i) => `rgba(10,10,10,${(i / LUT_STEPS).toFixed(3)})`);
+
+  // Reusable Web Audio pipeline per HTMLVideoElement (createMediaElementSource can only be called once)
+  const audioPipelines = new WeakMap();
+
+  function getOrCreateAudioPipeline(video) {
+    if (audioPipelines.has(video)) {
+      return audioPipelines.get(video);
+    }
+    const AudioCtx = global.AudioContext || global.webkitAudioContext;
+    if (!AudioCtx) return null;
+    try {
+      const ctx = new AudioCtx();
+      const source = ctx.createMediaElementSource(video);
+      const monitorGain = ctx.createGain();
+      monitorGain.gain.value = 1;
+      const recordDest = ctx.createMediaStreamDestination();
+
+      source.connect(monitorGain);
+      monitorGain.connect(ctx.destination);
+      source.connect(recordDest);
+
+      const pipeline = { ctx, source, monitorGain, recordDest };
+      audioPipelines.set(video, pipeline);
+      return pipeline;
+    } catch (_) {
+      return null;
+    }
+  }
 
   /**
    * Compute aspect-ratio-matched xx×xx grid presets from video dimensions.
@@ -49,9 +80,6 @@
     return presets;
   }
 
-  /**
-   * Apply optional contrast boost & inversion to normalized luminance [0..1].
-   */
   function adjustLuma(luma, highContrast, invert) {
     let v = luma;
     if (highContrast) {
@@ -76,9 +104,6 @@
       }
     }
 
-    /**
-     * Render one frame from source (HTMLVideoElement or Canvas) onto targetCtx.
-     */
     renderFrame(source, targetCtx, targetW, targetH, opts) {
       const {
         mode = 'arrows',
@@ -95,7 +120,7 @@
       }
 
       const bg = invert ? '#ffffff' : '#0a0a0a';
-      const fgRGB = invert ? '10,10,10' : '255,255,255';
+      const lut = invert ? BLACK_LUT : WHITE_LUT;
 
       targetCtx.fillStyle = bg;
       targetCtx.fillRect(0, 0, targetW, targetH);
@@ -104,11 +129,10 @@
       const cellH = targetH / rows;
 
       if (mode === 'braille') {
-        this._renderBraille(source, targetCtx, cols, rows, cellW, cellH, fgRGB, highContrast, invert);
+        this._renderBraille(source, targetCtx, cols, rows, cellW, cellH, lut, highContrast, invert);
         return;
       }
 
-      // Sample source at exact (cols x rows)
       this._ensureSampleSize(cols, rows);
       this.sampleCtx.drawImage(source, 0, 0, cols, rows);
       const imgData = this.sampleCtx.getImageData(0, 0, cols, rows).data;
@@ -125,7 +149,7 @@
       }
 
       if (mode === 'dots') {
-        this._renderDots(targetCtx, luma, cols, rows, cellW, cellH, fgRGB);
+        this._renderDots(targetCtx, luma, cols, rows, cellW, cellH, invert ? '#0a0a0a' : '#ffffff');
         return;
       }
 
@@ -135,17 +159,18 @@
       targetCtx.textBaseline = 'middle';
 
       if (mode === 'arrows') {
-        this._renderArrows(targetCtx, luma, cols, rows, cellW, cellH, fgRGB);
+        this._renderArrows(targetCtx, luma, cols, rows, cellW, cellH, lut);
       } else if (mode === 'ascii') {
-        this._renderRamp(targetCtx, luma, cols, rows, cellW, cellH, fgRGB, ASCII_RAMP);
+        this._renderRamp(targetCtx, luma, cols, rows, cellW, cellH, lut, ASCII_RAMP);
       } else if (mode === 'blocks') {
-        this._renderRamp(targetCtx, luma, cols, rows, cellW, cellH, fgRGB, BLOCK_RAMP);
+        this._renderRamp(targetCtx, luma, cols, rows, cellW, cellH, lut, BLOCK_RAMP);
       } else {
-        this._renderRamp(targetCtx, luma, cols, rows, cellW, cellH, fgRGB, SYMBOL_RAMP);
+        this._renderRamp(targetCtx, luma, cols, rows, cellW, cellH, lut, SYMBOL_RAMP);
       }
     }
 
-    _renderArrows(ctx, luma, cols, rows, cellW, cellH, fgRGB) {
+    _renderArrows(ctx, luma, cols, rows, cellW, cellH, lut) {
+      let lastBucket = -1;
       for (let y = 0; y < rows; y++) {
         const yUp = y > 0 ? y - 1 : y;
         const yDn = y < rows - 1 ? y + 1 : y;
@@ -159,7 +184,6 @@
           const xLt = x > 0 ? x - 1 : x;
           const xRt = x < cols - 1 ? x + 1 : x;
 
-          // Local gradient determines arrow direction (← ↑ ↓ →)
           const gx = luma[rowOff + xRt] - luma[rowOff + xLt];
           const gy = luma[yDn * cols + x] - luma[yUp * cols + x];
           const mag = Math.abs(gx) + Math.abs(gy);
@@ -172,7 +196,6 @@
               ch = gy > 0 ? '↓' : '↑';
             }
           } else {
-            // Deterministic tonal flow for smooth regions
             if (v < 0.30) ch = '↓';
             else if (v < 0.55) ch = '←';
             else if (v < 0.80) ch = '→';
@@ -180,14 +203,19 @@
           }
 
           const alpha = Math.min(1, 0.15 + v * 0.9);
-          ctx.fillStyle = `rgba(${fgRGB},${alpha.toFixed(2)})`;
+          const bucket = Math.round(alpha * LUT_STEPS);
+          if (bucket !== lastBucket) {
+            ctx.fillStyle = lut[bucket];
+            lastBucket = bucket;
+          }
           ctx.fillText(ch, (x + 0.5) * cellW, cy);
         }
       }
     }
 
-    _renderRamp(ctx, luma, cols, rows, cellW, cellH, fgRGB, ramp) {
+    _renderRamp(ctx, luma, cols, rows, cellW, cellH, lut, ramp) {
       const maxIdx = ramp.length - 1;
+      let lastBucket = -1;
       for (let y = 0; y < rows; y++) {
         const rowOff = y * cols;
         const cy = (y + 0.5) * cellH;
@@ -196,15 +224,20 @@
           const idx = Math.round(v * maxIdx);
           if (idx <= 0) continue;
           const alpha = Math.min(1, 0.2 + v * 0.85);
-          ctx.fillStyle = `rgba(${fgRGB},${alpha.toFixed(2)})`;
+          const bucket = Math.round(alpha * LUT_STEPS);
+          if (bucket !== lastBucket) {
+            ctx.fillStyle = lut[bucket];
+            lastBucket = bucket;
+          }
           ctx.fillText(ramp[idx], (x + 0.5) * cellW, cy);
         }
       }
     }
 
-    _renderDots(ctx, luma, cols, rows, cellW, cellH, fgRGB) {
+    _renderDots(ctx, luma, cols, rows, cellW, cellH, fgColor) {
       const maxR = Math.min(cellW, cellH) * 0.46;
-      ctx.fillStyle = `rgb(${fgRGB})`;
+      ctx.fillStyle = fgColor;
+      ctx.beginPath();
       for (let y = 0; y < rows; y++) {
         const rowOff = y * cols;
         const cy = (y + 0.5) * cellH;
@@ -212,14 +245,15 @@
           const v = luma[rowOff + x];
           if (v < 0.07) continue;
           const r = Math.sqrt(v) * maxR;
-          ctx.beginPath();
-          ctx.arc((x + 0.5) * cellW, cy, r, 0, Math.PI * 2);
-          ctx.fill();
+          const cx = (x + 0.5) * cellW;
+          ctx.moveTo(cx + r, cy);
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
         }
       }
+      ctx.fill();
     }
 
-    _renderBraille(source, ctx, cols, rows, cellW, cellH, fgRGB, highContrast, invert) {
+    _renderBraille(source, ctx, cols, rows, cellW, cellH, lut, highContrast, invert) {
       const sw = cols * 2;
       const sh = rows * 4;
       this._ensureSampleSize(sw, sh);
@@ -232,6 +266,7 @@
       ctx.textBaseline = 'middle';
 
       const threshold = highContrast ? 0.46 : 0.42;
+      let lastBucket = -1;
 
       for (let y = 0; y < rows; y++) {
         const cy = (y + 0.5) * cellH;
@@ -258,24 +293,33 @@
           if (mask === 0) continue;
           const avg = sum / 8;
           const alpha = Math.min(1, 0.35 + avg * 0.75);
-          ctx.fillStyle = `rgba(${fgRGB},${alpha.toFixed(2)})`;
+          const bucket = Math.round(alpha * LUT_STEPS);
+          if (bucket !== lastBucket) {
+            ctx.fillStyle = lut[bucket];
+            lastBucket = bucket;
+          }
           ctx.fillText(String.fromCharCode(0x2800 + mask), (x + 0.5) * cellW, cy);
         }
       }
     }
   }
 
-  /**
-   * Pick the highest-quality MediaRecorder MIME type supported by the browser.
-   */
-  function pickBestMimeType() {
-    const candidates = [
-      { mime: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', ext: 'mp4' },
-      { mime: 'video/mp4', ext: 'mp4' },
-      { mime: 'video/webm;codecs=vp9,opus', ext: 'webm' },
-      { mime: 'video/webm;codecs=vp8,opus', ext: 'webm' },
-      { mime: 'video/webm', ext: 'webm' },
-    ];
+  function pickBestMimeType(hasAudio) {
+    const candidates = hasAudio
+      ? [
+          { mime: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', ext: 'mp4' },
+          { mime: 'video/webm;codecs=vp9,opus', ext: 'webm' },
+          { mime: 'video/webm;codecs=vp8,opus', ext: 'webm' },
+          { mime: 'video/mp4', ext: 'mp4' },
+          { mime: 'video/webm', ext: 'webm' },
+        ]
+      : [
+          { mime: 'video/mp4;codecs=avc1.42E01E', ext: 'mp4' },
+          { mime: 'video/webm;codecs=vp9', ext: 'webm' },
+          { mime: 'video/webm;codecs=vp8', ext: 'webm' },
+          { mime: 'video/mp4', ext: 'mp4' },
+          { mime: 'video/webm', ext: 'webm' },
+        ];
     for (const c of candidates) {
       if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(c.mime)) {
         return c;
@@ -285,23 +329,28 @@
   }
 
   /**
-   * Export the loaded video at exact native resolution & original aspect ratio.
+   * Export the full video at exact native resolution & original aspect ratio (both landscape and portrait).
    */
   function exportNativeVideo({ video, engine, getOptions, onProgress, onPreviewFrame }) {
     let cancelled = false;
+    let finished = false;
     let recorder = null;
     let rafId = null;
-    let vfcId = null;
+    let seekFallbackTimer = null;
 
     const promise = new Promise((resolve, reject) => {
-      const nativeW = video.videoWidth;
-      const nativeH = video.videoHeight;
+      const rawW = video.videoWidth;
+      const rawH = video.videoHeight;
       const duration = video.duration;
 
-      if (!nativeW || !nativeH || !isFinite(duration) || duration <= 0) {
+      if (!rawW || !rawH || !isFinite(duration) || duration <= 0) {
         reject(new Error('無法讀取影片原生尺寸或長度'));
         return;
       }
+
+      // Ensure even pixel dimensions for strict H.264/VP9 encoders while keeping exact native aspect ratio
+      const nativeW = Math.max(2, rawW - (rawW % 2));
+      const nativeH = Math.max(2, rawH - (rawH % 2));
 
       const exportCanvas = document.createElement('canvas');
       exportCanvas.width = nativeW;
@@ -312,21 +361,20 @@
       const canvasStream = exportCanvas.captureStream(fps);
       const tracks = [...canvasStream.getVideoTracks()];
 
-      // Preserve original audio tracks if available
-      try {
-        const capFn = video.captureStream || video.mozCaptureStream;
-        if (typeof capFn === 'function') {
-          const mediaStream = capFn.call(video);
-          const audioTracks = mediaStream.getAudioTracks();
+      // Route audio cleanly through Web Audio API so muted preview never causes browser 5s throttle or lost audio
+      const pipeline = getOrCreateAudioPipeline(video);
+      let hasAudio = false;
+      if (pipeline) {
+        const audioTracks = pipeline.recordDest.stream.getAudioTracks();
+        if (audioTracks.length > 0) {
           for (const t of audioTracks) tracks.push(t);
+          hasAudio = true;
         }
-      } catch (_) {
-        // Silent export fallback if audio capture is restricted
       }
 
       const combinedStream = new MediaStream(tracks);
-      const { mime, ext } = pickBestMimeType();
-      const bitrate = Math.min(24_000_000, Math.max(6_000_000, Math.round(nativeW * nativeH * 6)));
+      const { mime, ext } = pickBestMimeType(hasAudio);
+      const bitrate = Math.min(20_000_000, Math.max(5_000_000, Math.round(nativeW * nativeH * 5)));
 
       const recOpts = { videoBitsPerSecond: bitrate };
       if (mime) recOpts.mimeType = mime;
@@ -348,17 +396,53 @@
       const prevTime = video.currentTime;
 
       const cleanup = () => {
-        if (rafId !== null) cancelAnimationFrame(rafId);
-        if (vfcId !== null && typeof video.cancelVideoFrameCallback === 'function') {
-          video.cancelVideoFrameCallback(vfcId);
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
         }
-        video.onended = null;
+        if (seekFallbackTimer !== null) {
+          clearTimeout(seekFallbackTimer);
+          seekFallbackTimer = null;
+        }
+        video.removeEventListener('ended', finishExport);
+        video.removeEventListener('seeked', onSeekReady);
         video.pause();
         video.loop = prevLoop;
         video.muted = prevMuted;
+        if (pipeline) {
+          pipeline.monitorGain.gain.value = 1;
+        }
         try {
-          video.currentTime = prevTime;
+          video.currentTime = Math.min(prevTime, Math.max(0, duration - 0.1));
         } catch (_) {}
+      };
+
+      const finishExport = () => {
+        if (finished) return;
+        finished = true;
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        if (!cancelled && video.readyState >= 2) {
+          engine.renderFrame(video, exportCtx, nativeW, nativeH, {
+            ...getOptions(),
+            compareOriginal: false,
+          });
+          if (typeof onProgress === 'function') onProgress(100);
+        }
+        if (recorder && recorder.state === 'recording') {
+          try {
+            recorder.requestData();
+          } catch (_) {}
+          setTimeout(() => {
+            if (recorder && recorder.state !== 'inactive') {
+              recorder.stop();
+            }
+          }, 80);
+        } else if (recorder && recorder.state !== 'inactive') {
+          recorder.stop();
+        }
       };
 
       recorder.onstop = () => {
@@ -372,62 +456,87 @@
       };
 
       recorder.onerror = (e) => {
+        finished = true;
         cleanup();
         reject(e.error || new Error('錄製失敗'));
       };
 
-      const drawStep = () => {
-        if (cancelled) return;
-        const opts = getOptions();
-        engine.renderFrame(video, exportCtx, nativeW, nativeH, {
-          ...opts,
-          compareOriginal: false,
-        });
-        if (typeof onPreviewFrame === 'function') {
-          onPreviewFrame(exportCanvas);
-        }
-        const pct = Math.min(99, Math.round((video.currentTime / duration) * 100));
-        if (typeof onProgress === 'function') onProgress(pct);
-
-        if (!video.ended && !video.paused) {
-          if (typeof video.requestVideoFrameCallback === 'function') {
-            vfcId = video.requestVideoFrameCallback(drawStep);
-          } else {
-            rafId = requestAnimationFrame(drawStep);
+      // Persistent RAF pump: never aborts on transient buffering pauses, runs until video.ended
+      const drawLoop = () => {
+        if (cancelled || finished) return;
+        if (video.readyState >= 2) {
+          const opts = getOptions();
+          engine.renderFrame(video, exportCtx, nativeW, nativeH, {
+            ...opts,
+            compareOriginal: false,
+          });
+          if (typeof onPreviewFrame === 'function') {
+            onPreviewFrame(exportCanvas);
           }
+          const pct = Math.min(99, Math.max(0, Math.round((video.currentTime / duration) * 100)));
+          if (typeof onProgress === 'function') onProgress(pct);
         }
+
+        if (video.ended) {
+          finishExport();
+          return;
+        }
+        rafId = requestAnimationFrame(drawLoop);
+      };
+
+      let started = false;
+      const startRecording = async () => {
+        if (started || cancelled) return;
+        started = true;
+        if (seekFallbackTimer !== null) {
+          clearTimeout(seekFallbackTimer);
+          seekFallbackTimer = null;
+        }
+        video.removeEventListener('seeked', onSeekReady);
+
+        // Mute speakers via Web Audio monitorGain, keep video.muted=false so audio records & decoder stays active
+        if (pipeline) {
+          if (pipeline.ctx.state === 'suspended') {
+            try { await pipeline.ctx.resume(); } catch (_) {}
+          }
+          pipeline.monitorGain.gain.value = 0;
+          video.muted = false;
+        }
+
+        // Render initial frame at t=0 before starting MediaRecorder
+        if (video.readyState >= 2) {
+          engine.renderFrame(video, exportCtx, nativeW, nativeH, {
+            ...getOptions(),
+            compareOriginal: false,
+          });
+        }
+
+        video.addEventListener('ended', finishExport, { once: true });
+        recorder.start(1000);
+
+        try {
+          await video.play();
+          rafId = requestAnimationFrame(drawLoop);
+        } catch (err) {
+          finished = true;
+          if (recorder && recorder.state !== 'inactive') recorder.stop();
+          reject(err);
+        }
+      };
+
+      const onSeekReady = () => {
+        startRecording();
       };
 
       video.loop = false;
       video.pause();
 
-      const startRecording = () => {
-        video.onseeked = null;
-        if (cancelled) {
-          cleanup();
-          resolve({ cancelled: true });
-          return;
-        }
-        recorder.start(250);
-        video.onended = () => {
-          if (typeof onProgress === 'function') onProgress(100);
-          if (recorder && recorder.state !== 'inactive') {
-            recorder.stop();
-          }
-        };
-        video.play().then(() => {
-          drawStep();
-        }).catch((err) => {
-          if (recorder && recorder.state !== 'inactive') recorder.stop();
-          reject(err);
-        });
-      };
-
-      video.onseeked = startRecording;
-      if (video.currentTime === 0) {
+      if (video.currentTime <= 0.01) {
         startRecording();
       } else {
+        video.addEventListener('seeked', onSeekReady, { once: true });
         video.currentTime = 0;
+        seekFallbackTimer = setTimeout(startRecording, 600);
       }
     });
 
@@ -435,6 +544,11 @@
       promise,
       cancel() {
         cancelled = true;
+        finished = true;
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
         if (recorder && recorder.state !== 'inactive') {
           recorder.stop();
         }
